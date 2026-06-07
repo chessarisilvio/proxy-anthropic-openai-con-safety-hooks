@@ -1,0 +1,50 @@
+{
+  "enabled": true,
+  "hooks": {
+    "pre-bash": {
+      "enabled": true,
+      "order": 1,
+      "description": "Esegue script bash prima di inoltrare la richiesta",
+      "timeout_ms": 10000,
+      "on_error": "log_and_continue",
+      "allowed_scripts": [
+        "validate_prompt",
+        "log_request",
+        "check_rate_limit"
+      ]
+    },
+    "post-edit": {
+      "enabled": true,
+      "order": 2,
+      "description": "Modifica/analizza la risposta del provider",
+      "timeout_ms": 15000,
+      "on_error": "log_and_continue",
+      "allowed_scripts": [
+        "sanitize_response",
+        "format_output",
+        "extract_data"
+      ]
+    },
+    "memory": {
+      "enabled": true,
+      "order": 3,
+      "description": "Query/aggiornamento memoria semantica ChromaDB",
+      "timeout_ms": 10000,
+      "on_error": "log_and_continue",
+      "chroma_db_url": "http://localhost:8100",
+      "collection": "rag_memories"
+    }
+  },
+  "endpoint_overrides": {
+    "/v1/messages": {
+      "pre-bash": true,
+      "post-edit": true,
+      "memory": true
+    },
+    "/v1/chat/completions": {
+      "pre-bash": true,
+      "post-edit": true,
+      "memory": true
+    }
+  }
+}
