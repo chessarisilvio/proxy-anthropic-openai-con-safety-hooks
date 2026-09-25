@@ -4,6 +4,8 @@ node_modules/
 dist/
 build/
 *.log
+*.log.enc
+logs/
 worker-log.txt
 TASK.md
 PROGRESS.md
