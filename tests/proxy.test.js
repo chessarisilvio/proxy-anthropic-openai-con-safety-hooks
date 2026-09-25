@@ -18,8 +18,11 @@ const {
 
 const RateLimiter = require('../src/utils/rate-limiter');
 const EncryptedLogger = require('../src/utils/encrypted-logger');
-const { sanitizeResponse } = require('../src/hooks/post-edit');
+const { sanitizeResponse, executePostEdit } = require('../src/hooks/post-edit');
 const { ChromaClient } = require('../src/hooks/memory');
+const { executePreBash } = require('../src/hooks/pre-bash');
+
+const NOOP_LOGGER = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
 // ─── Normalizer Tests ─────────────────────────────────────────────
 
@@ -209,7 +212,7 @@ describe('Rate Limiter', () => {
 describe('Encrypted Logger', () => {
   it('crittografa e decrittografa correttamente', () => {
     const key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-    const logger = new EncryptedLogger({ encryptionKey: key, vaultPath: '/tmp/test-vault-logs' });
+    const logger = new EncryptedLogger({ encryptionKey: key, logDir: '/tmp/test-vault-logs' });
 
     const plaintext = '{"level":"INFO","message":"test"}';
     const encrypted = logger.encrypt(plaintext);
@@ -220,7 +223,7 @@ describe('Encrypted Logger', () => {
 
   it('crea entry strutturate', () => {
     const key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-    const logger = new EncryptedLogger({ encryptionKey: key, vaultPath: '/tmp/test-vault-logs' });
+    const logger = new EncryptedLogger({ encryptionKey: key, logDir: '/tmp/test-vault-logs' });
 
     const entry = logger._createEntry('WARN', 'test warning', { ip: '1.2.3.4' });
     const parsed = JSON.parse(entry);
@@ -258,6 +261,54 @@ describe('ChromaClient', () => {
     const client = new ChromaClient('http://localhost:8100', 'test_collection');
     assert.strictEqual(client.baseUrl, 'http://localhost:8100');
     assert.strictEqual(client.collection, 'test_collection');
+  });
+});
+
+// ─── Hook script execution (src/scripts/hooks/) ───────────────────
+
+describe('Pre-Bash — esecuzione script reale', () => {
+  it('trova ed esegue uno script autorizzato in src/scripts/hooks', async () => {
+    const config = {
+      hooks: {
+        'pre-bash': {
+          enabled: true,
+          on_error: 'log_and_continue',
+          allowed_scripts: ['validate_prompt']
+        }
+      }
+    };
+
+    const result = await executePreBash('validate_prompt', {
+      request: { model: 'claude-sonnet-4-20250514' },
+      model: 'claude-sonnet-4-20250514',
+      prompt: 'test'
+    }, config, NOOP_LOGGER);
+
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.stdout, 'Validazione prompt completata');
+  });
+});
+
+describe('Post-Edit — esecuzione script reale', () => {
+  it('trova ed esegue uno script autorizzato in src/scripts/hooks', async () => {
+    const config = {
+      hooks: {
+        'post-edit': {
+          enabled: true,
+          on_error: 'log_and_continue',
+          allowed_scripts: ['sanitize_response']
+        }
+      }
+    };
+
+    const result = await executePostEdit('sanitize_response', {
+      response: { content: [] },
+      model: 'claude-sonnet-4-20250514',
+      prompt: 'test'
+    }, config, NOOP_LOGGER);
+
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.stdout, 'Sanitizzazione completata');
   });
 });
 
