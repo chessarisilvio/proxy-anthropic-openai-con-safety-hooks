@@ -4,35 +4,31 @@
  */
 
 const express = require('express');
-const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 
 const RateLimiter = require('./utils/rate-limiter');
 const {
-  anthropicToOpenAI,
   openAItoAnthropic,
   anthropicResponseToOpenAI,
-  openAIResponseToAnthropic,
   anthropicStreamToOpenAI
 } = require('./utils/normalizer');
 const { runPreBashPipeline } = require('./hooks/pre-bash');
 const { runPostEditPipeline } = require('./hooks/post-edit');
 const { runMemoryPipeline } = require('./hooks/memory');
+const EncryptedLogger = require('./utils/encrypted-logger');
 
 const app = express();
 
 // ─── Configurazione ───────────────────────────────────────────────
 
 const PORT = parseInt(process.env.PROXY_PORT, 10) || 3000;
-const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || '0123456789abcdef0123456789abcdef';
 const LOG_PATH = process.env.LOG_PATH || './logs';
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
 const ANTHROPIC_BASE_URL = process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com';
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || 'https://api.openai.com';
 
-const RATE_LIMIT_MINUTES = parseInt(process.env.RATE_LIMIT_MINUTES, 10) || 60;
 const RATE_LIMIT_MAX_PER_MINUTE = parseInt(process.env.RATE_LIMIT_MAX_PER_MINUTE, 10) || 60;
 const RATE_LIMIT_MAX_PER_HOUR = parseInt(process.env.RATE_LIMIT_MAX_PER_HOUR, 10) || 1000;
 
@@ -47,25 +43,9 @@ try {
 }
 
 // ─── Logger crittografato ─────────────────────────────────────────
+// Usa la classe EncryptedLogger (AES-256-GCM, scrittura su file in LOG_PATH).
 
-const { encrypt } = require('./utils/encrypted-logger');
-const logger = {
-  _encrypt: (text) => encrypt(text),
-  _write: (level, message, meta = {}) => {
-    const entry = JSON.stringify({
-      ts: new Date().toISOString(),
-      level,
-      message,
-      ...meta
-    });
-    const encrypted = encrypt(entry);
-    console.log(`[${level}] ${encrypted}`);
-  },
-  info: (msg, meta) => this._write('INFO', msg, meta),
-  warn: (msg, meta) => this._write('WARN', msg, meta),
-  error: (msg, meta) => this._write('ERROR', msg, meta),
-  debug: (msg, meta) => this._write('DEBUG', msg, meta)
-};
+const logger = new EncryptedLogger({ logDir: LOG_PATH });
 
 // ─── Rate Limiter ─────────────────────────────────────────────────
 
@@ -153,7 +133,7 @@ app.post('/v1/messages', async (req, res) => {
 
     // 3. Inoltra ad Anthropic
     const isStream = processedRequest.stream === true;
-    const http = require('https');
+    const transport = ANTHROPIC_BASE_URL.startsWith('http://') ? require('http') : require('https');
 
     const anthropicHeaders = {
       'content-type': 'application/json',
@@ -161,7 +141,7 @@ app.post('/v1/messages', async (req, res) => {
       'anthropic-version': '2023-06-01'
     };
 
-    const proxyReq = http.request(
+    const proxyReq = transport.request(
       `${ANTHROPIC_BASE_URL}/v1/messages`,
       {
         method: 'POST',
@@ -169,9 +149,9 @@ app.post('/v1/messages', async (req, res) => {
         timeout: 60000
       },
       (proxyRes) => {
-        res.writeHead(proxyRes.statusCode, proxyRes.headers);
-
         if (isStream) {
+          res.writeHead(proxyRes.statusCode, proxyRes.headers);
+
           proxyRes.on('data', (chunk) => {
             const lines = chunk.toString().split('\n');
             for (const line of lines) {
@@ -198,16 +178,16 @@ app.post('/v1/messages', async (req, res) => {
         } else {
           let body = '';
           proxyRes.on('data', chunk => { body += chunk; });
-          proxyRes.on('end', () => {
+          proxyRes.on('end', async () => {
             try {
-              const anthropicResponse = JSON.parse(body);
-              const openaiResponse = anthropicResponseToOpenAI(anthropicResponse);
+              let anthropicResponse = JSON.parse(body);
 
-              // 4. Hook Post-Edit
+              // 4. Hook Post-Edit (opera sui content block nativi Anthropic,
+              // prima della normalizzazione in formato OpenAI)
               if (hookConfig.endpoint_overrides?.['/v1/messages']?.['post-edit']) {
-                const postResult = runPostEditPipeline(
+                const postResult = await runPostEditPipeline(
                   {
-                    response: openaiResponse,
+                    response: anthropicResponse,
                     model,
                     prompt: JSON.stringify(processedRequest),
                     clientIp: ip
@@ -216,16 +196,18 @@ app.post('/v1/messages', async (req, res) => {
                   logger
                 );
                 if (postResult.success && postResult.modifiedResponse) {
-                  Object.assign(openaiResponse, postResult.modifiedResponse);
+                  anthropicResponse = postResult.modifiedResponse;
                 }
               }
+
+              const openaiResponse = anthropicResponseToOpenAI(anthropicResponse);
 
               logger.info('Risposta inoltrata', {
                 ip, model, duration: Date.now() - startTime,
                 tokens: openaiResponse.usage?.total_tokens || 0
               });
 
-              res.json(openaiResponse);
+              res.status(proxyRes.statusCode).json(openaiResponse);
             } catch (err) {
               logger.error('Errore parsing risposta Anthropic', { ip, error: err.message });
               res.status(502).json({
@@ -323,7 +305,7 @@ app.post('/v1/chat/completions', async (req, res) => {
       requestBody = openAItoAnthropic({ body: processedRequest });
     }
 
-    const http = require('https');
+    const transport = targetUrl.startsWith('http://') ? require('http') : require('https');
     const providerHeaders = {
       'content-type': 'application/json',
       'authorization': `Bearer ${apiKey}`
@@ -337,7 +319,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     const proxyPath = toAnthropic ? '/v1/messages' : '/v1/chat/completions';
 
-    const proxyReq = http.request(
+    const proxyReq = transport.request(
       `${targetUrl}${proxyPath}`,
       {
         method: 'POST',
@@ -345,9 +327,9 @@ app.post('/v1/chat/completions', async (req, res) => {
         timeout: 60000
       },
       (proxyRes) => {
-        res.writeHead(proxyRes.statusCode, proxyRes.headers);
-
         if (isStream) {
+          res.writeHead(proxyRes.statusCode, proxyRes.headers);
+
           proxyRes.on('data', (chunk) => {
             const lines = chunk.toString().split('\n');
             for (const line of lines) {
@@ -379,18 +361,14 @@ app.post('/v1/chat/completions', async (req, res) => {
         } else {
           let body = '';
           proxyRes.on('data', chunk => { body += chunk; });
-          proxyRes.on('end', () => {
+          proxyRes.on('end', async () => {
             try {
               let providerResponse = JSON.parse(body);
 
-              // Normalizza risposta
-              if (toAnthropic) {
-                providerResponse = anthropicResponseToOpenAI(providerResponse);
-              }
-
-              // 5. Hook Post-Edit
+              // 5. Hook Post-Edit (su risposta nativa del provider, prima
+              // di normalizzare i content block Anthropic in formato OpenAI)
               if (hookConfig.endpoint_overrides?.['/v1/chat/completions']?.['post-edit']) {
-                const postResult = runPostEditPipeline(
+                const postResult = await runPostEditPipeline(
                   {
                     response: providerResponse,
                     model,
@@ -401,8 +379,13 @@ app.post('/v1/chat/completions', async (req, res) => {
                   logger
                 );
                 if (postResult.success && postResult.modifiedResponse) {
-                  Object.assign(providerResponse, postResult.modifiedResponse);
+                  providerResponse = postResult.modifiedResponse;
                 }
+              }
+
+              // Normalizza risposta
+              if (toAnthropic) {
+                providerResponse = anthropicResponseToOpenAI(providerResponse);
               }
 
               logger.info('Risposta inoltrata', {
@@ -411,7 +394,7 @@ app.post('/v1/chat/completions', async (req, res) => {
                 tokens: providerResponse.usage?.total_tokens || 0
               });
 
-              res.json(providerResponse);
+              res.status(proxyRes.statusCode).json(providerResponse);
             } catch (err) {
               logger.error('Errore parsing risposta provider', { ip, error: err.message });
               res.status(502).json({
@@ -474,13 +457,15 @@ app.use((err, req, res, next) => {
 
 // ─── Avvio ────────────────────────────────────────────────────────
 
-app.listen(PORT, () => {
+const httpServer = app.listen(PORT, () => {
   console.log(`[Proxy] Server avviato su porta ${PORT}`);
   console.log(`[Proxy] Endpoints: POST /v1/messages (Anthropic), POST /v1/chat/completions (OpenAI)`);
   console.log(`[Proxy] Health: GET /health`);
   console.log(`[Proxy] Hooks: ${hookConfig.enabled ? 'ATTIVI' : 'DISATTIVI'}`);
   console.log(`[Proxy] Rate Limit: ${RATE_LIMIT_MAX_PER_MINUTE} req/min, ${RATE_LIMIT_MAX_PER_HOUR} req/ora`);
 });
+app.server = httpServer;
+app.rateLimiter = rateLimiter;
 
 // ─── Cleanup ──────────────────────────────────────────────────────
 

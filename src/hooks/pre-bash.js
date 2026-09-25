@@ -6,7 +6,7 @@
 const { execFile } = require('child_process');
 const path = require('path');
 
-const SCRIPTS_DIR = path.join(__dirname, '../../scripts/hooks');
+const SCRIPTS_DIR = path.join(__dirname, '../scripts/hooks');
 
 /**
  * Esegue uno script pre-bash autorizzato
